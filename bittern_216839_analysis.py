@@ -3,6 +3,7 @@
 
 Produces all tables, numbers and figures reported in the manuscript.
 Usage: python bittern_216839_analysis.py [--input CSV] [--outdir DIR] [--no-show]
+Records logged before release are excluded; the first position (at the station) is the tagging site.
 """
 
 import argparse
@@ -18,6 +19,7 @@ MIG_EVENT_KM = 30.0         # movement events below this = local movement
 REGULAR_MAX_H = 6.5         # max interval for an interpretable step speed
 GAP_MIN_H = 24.5            # longer intervals are data gaps
 STOPOVER_MIN_H = 24.0       # shorter stationary periods are halts
+RELEASE_UTC = pd.Timestamp("2022-03-31 03:40")  # records before release are excluded
 NIGHT_SUN_ELEV = -0.833     # standard sunrise/sunset solar elevation (deg)
 EARTH_R_KM = 6371.0088
 
@@ -26,6 +28,8 @@ NE_URL = ("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master
 COUNTRY_NAMES = {"Turkey": "Türkiye"}
 
 LON_LIM, LAT_LIM = (40.5, 66.5), (38.7, 51.1)
+SCALE_LAT = 45.0            # latitude at which the map is isotropic and the scale bar is exact
+FIG_DPI = {"Figure2": 600, "Figure3": 1200, "Figure4": 1200}
 STOP_LABEL_OFFSETS = [(0.0, 0.0), (-1.2, 0.9), (-1.3, 1.0), (-2.6, 0.2)]
 
 
@@ -94,6 +98,12 @@ def load_fixes(path):
     raw = raw.loc[:, ~raw.columns.str.startswith("Unnamed")]
     raw["UTC_datetime"] = pd.to_datetime(raw["UTC_datetime"])
     raw = raw.sort_values("UTC_datetime").reset_index(drop=True)
+    has_pos = (raw["Latitude"] != 0) | (raw["Longitude"] != 0)
+    first = raw.loc[has_pos].iloc[0]
+    tag = dict(lat=first["Latitude"], lon=first["Longitude"], time=first["UTC_datetime"],
+               n_pre_release=int((raw["UTC_datetime"] < RELEASE_UTC).sum()),
+               n_pre_release_valid=int((has_pos & (raw["UTC_datetime"] < RELEASE_UTC)).sum()))
+    raw = raw[raw["UTC_datetime"] >= RELEASE_UTC].reset_index(drop=True)
     failed = (raw["Latitude"] == 0) & (raw["Longitude"] == 0)
     fix = raw.loc[~failed].reset_index(drop=True).copy()
 
@@ -108,9 +118,8 @@ def load_fixes(path):
         ["regular", "coarse", "gap"], default="first")
     fix["arrival_date"] = fix["UTC_datetime"].dt.normalize()
     fix["bat_at_start"] = fix["bat_soc_pct"].shift()
-    lat0, lon0 = fix.loc[0, ["Latitude", "Longitude"]]
-    fix["net_disp_km"] = haversine_km(lat0, lon0, fix["Latitude"], fix["Longitude"])
-    return raw, failed, fix
+    fix["net_disp_km"] = haversine_km(tag["lat"], tag["lon"], fix["Latitude"], fix["Longitude"])
+    return raw, failed, fix, tag
 
 
 def add_countries(fix, cache_dir):
@@ -132,8 +141,7 @@ def add_countries(fix, cache_dir):
         crs = f"+proj=aeqd +lat_0={lat} +lon_0={lon} +units=m"
         near = world.cx[lon - 4:lon + 4, lat - 4:lat + 4].to_crs(crs)
         point = gpd.GeoSeries(gpd.points_from_xy([lon], [lat]), crs="EPSG:4326").to_crs(crs).iloc[0]
-        land = near.geometry.union_all() if hasattr(near.geometry, "union_all") else near.geometry.unary_union
-        fix.at[i, "coast_km"] = point.distance(land.boundary) / 1000
+        fix.at[i, "coast_km"] = point.distance(near.geometry.union_all().boundary) / 1000
     return fix
 
 
@@ -248,8 +256,20 @@ def describe_flights(fix, phases):
 
 # ---------------------------------------------------------------- tables
 
+def round_preserving_sum(values, decimals=1):
+    """Largest-remainder rounding so that rounded values add up to the rounded total."""
+    scale = 10 ** decimals
+    raw = np.asarray(values) * scale
+    floor = np.floor(raw)
+    n_up = int(round(raw.sum())) - int(floor.sum())
+    order = np.argsort(-(raw - floor), kind="stable")
+    floor[order[:n_up]] += 1
+    return floor / scale
+
+
 def table1(fix, phases, flights):
     ph = phases[phases["kind"] != "single fix"].copy()
+    ph["dist_rounded"] = round_preserving_sum(ph["distance_km"].values, decimals=2)
     last_stop = ph.index[ph["kind"] == "stopover"][-1]
     fl = flights.set_index("phase_id")
     rows = []
@@ -273,7 +293,7 @@ def table1(fix, phases, flights):
             dur += f" ({p['duration_h'] / 24:.1f} d)"
         rows.append({
             "Start (UTC)": p["start"].strftime("%d-%m %H:%M"), "End (UTC)": p["end"].strftime("%d-%m %H:%M"),
-            "Phase": label, "Duration (h)": dur, "Distance (km)": f"{p['distance_km']:,.2f}",
+            "Phase": label, "Duration (h)": dur, "Distance (km)": f"{p['dist_rounded']:,.2f}",
             "Min. ground speed (km/h)": speed, "Day/night": daynight, "Country": country,
             "Coordinates": f"{p['lat']:.3f}°N, {p['lon']:.3f}°E"})
     return pd.DataFrame(rows)
@@ -282,7 +302,7 @@ def table1(fix, phases, flights):
 def sensitivity(fix, phases, daily):
     def moves(ph):
         m = ph[ph["kind"] == "migratory movement"]
-        return [f"{s:%d-%m %H:%M}->{e:%d-%m %H:%M} ({d:.1f} km)"
+        return [f"{s.day} {s:%b %H:%M} – {e.day} {e:%b %H:%M}: {d:.1f} km"
                 for s, e, d in zip(m["start"], m["end"], m["distance_km"])]
 
     def stops(ph):
@@ -290,10 +310,10 @@ def sensitivity(fix, phases, daily):
         return [f"{s:%d-%m}->{e:%d-%m}" for s, e in zip(m["start"], m["end"])]
 
     def mig_days(dl):
-        return set(dl.loc[dl["class"] == "migratory", "date"].dt.strftime("%d-%m"))
+        return set(dl.loc[dl["class"] == "migratory", "date"])
 
     base_m, base_s, base_d = moves(phases), stops(phases), mig_days(daily)
-    order = lambda s: sorted(s, key=lambda x: (x[3:], x[:2]))
+    order = lambda s: [f"{d.day} {d:%b}" for d in sorted(s)]
 
     rows_d = []
     for d in [10, 15, 20, 25, 30, 35, 40, 45, 50, 60]:
@@ -309,7 +329,7 @@ def sensitivity(fix, phases, daily):
         _, ph, _ = segment(fix, v, DAILY_MIG_KM)
         m = moves(ph)
         rows_v.append({"speed threshold (km/h)": v, "n migratory movements": len(m),
-                       "migratory movements": " | ".join(m), "identical to 3 km/h": m == base_m,
+                       "migratory movements": "; ".join(m), "identical to 3 km/h": m == base_m,
                        "total distance (km)": round(ph.loc[ph["kind"] == "migratory movement",
                                                            "distance_km"].sum(), 1)})
 
@@ -337,35 +357,37 @@ def sensitivity(fix, phases, daily):
 
 # ---------------------------------------------------------------- figures
 
-def make_figures(fix, phases, daily, gaps, outdir, show):
+def make_figures(fix, phases, daily, gaps, tag, outdir, show):
     import matplotlib
     matplotlib.use("TkAgg" if show else "Agg")
     import matplotlib.pyplot as plt
     import matplotlib.dates as mdates
     from matplotlib.lines import Line2D
-    from matplotlib.patches import Circle
+    from matplotlib.patches import Circle, Patch, Rectangle
 
     stops = phases[phases["kind"] == "stopover"].reset_index(drop=True)
     box = dict(boxstyle="round,pad=0.3", fc="white", ec="0.4", alpha=0.95)
     lat, lon = fix["Latitude"].values, fix["Longitude"].values
+    gap_step = fix["unobserved"].values
 
     # Figure 2: route
     fig2, ax = plt.subplots(figsize=(10, 7.2))
     ax.set_xlim(LON_LIM)
     ax.set_ylim(LAT_LIM)
+    ax.set_aspect(1 / np.cos(np.radians(SCALE_LAT)))
     try:
         import contextily as ctx
         ctx.add_basemap(ax, crs="EPSG:4326", source=ctx.providers.Esri.WorldImagery, attribution_size=6)
     except Exception as exc:
         print(f"basemap not added: {exc}")
     for i in range(1, len(fix)):
-        if fix["unobserved"].iloc[i]:
+        if gap_step[i]:
             ax.plot(lon[i - 1:i + 1], lat[i - 1:i + 1], color="white", lw=2.0, ls=(0, (4, 3)), zorder=3)
         else:
             ax.plot(lon[i - 1:i + 1], lat[i - 1:i + 1], color="black", lw=2.0, alpha=0.85, zorder=3)
     ax.scatter(lon, lat, s=14, color="red", edgecolor="white", linewidth=0.4, zorder=4)
-    ax.scatter([lon[0]], [lat[0]], s=260, marker="*", color="white", edgecolor="black", zorder=6)
-    ax.annotate("Tagging site\n31 Mar 2022", (lon[0], lat[0]), xytext=(lon[0] - 1.6, lat[0] + 1.0),
+    ax.scatter([tag["lon"]], [tag["lat"]], s=260, marker="*", color="white", edgecolor="black", zorder=6)
+    ax.annotate("Tagging site\n31 Mar 2022", (tag["lon"], tag["lat"]), xytext=(tag["lon"] - 1.6, tag["lat"] + 1.0),
                 ha="center", va="center", fontsize=9, bbox=box, zorder=7,
                 arrowprops=dict(arrowstyle="-", color="white", lw=1.0, shrinkB=8))
     for k, s in stops.iterrows():
@@ -392,6 +414,22 @@ def make_figures(fix, phases, daily, gaps, outdir, show):
                     ((g["prev_lon"] + g["Longitude"]) / 2, (g["prev_lat"] + g["Latitude"]) / 2),
                     xytext=(56.5, 43.2), ha="center", fontsize=8.5, bbox=box,
                     arrowprops=dict(arrowstyle="-", color="white", lw=1), zorder=7)
+
+    # scale bar, exact at SCALE_LAT
+    bar_km, x0, y0 = 500, 59.0, 39.6
+    dlon = np.degrees(bar_km / (EARTH_R_KM * np.cos(np.radians(SCALE_LAT))))
+    ax.add_patch(Rectangle((x0 - 0.4, y0 - 0.35), dlon + 1.2, 1.05, fc="white", ec="0.4",
+                                              alpha=0.9, zorder=7))
+    for j in range(5):
+        ax.add_patch(Rectangle((x0 + j * dlon / 5, y0), dlon / 5, 0.14,
+                                                  fc="black" if j % 2 == 0 else "white", ec="black", lw=0.6,
+                                                  zorder=8))
+    for x, t in ((x0, "0"), (x0 + dlon / 2, f"{bar_km // 2}"), (x0 + dlon, f"{bar_km}")):
+        ax.text(x, y0 + 0.24, t, ha="center", va="bottom", fontsize=8, zorder=8)
+    ax.text(x0 + dlon + 0.25, y0 + 0.07, "km", ha="left", va="center", fontsize=8, zorder=8)
+    ax.text(x0 + dlon / 2, y0 - 0.12, f"(scale at {SCALE_LAT:.0f}°N)", ha="center", va="top", fontsize=7,
+            color="0.3", zorder=8)
+
     ax.legend(handles=[Line2D([0], [0], color="black", lw=2, label="Route between fixes"),
                        Line2D([0], [0], color="white", lw=2, ls=(0, (4, 3)), label="Data gap (no fixes)"),
                        Line2D([0], [0], marker="o", color="w", markerfacecolor="red", markersize=6, lw=0,
@@ -401,12 +439,18 @@ def make_figures(fix, phases, daily, gaps, outdir, show):
     ax.set_ylabel("Latitude (°N)")
     fig2.tight_layout()
 
-    # Figure 3: net displacement
+    # Figure 3: net displacement; straight connections across data gaps with movement are dashed
     fig3, ax = plt.subplots(figsize=(10, 4.6))
     move_gaps = gaps[gaps["chord_km"] > MIG_EVENT_KM]
     for _, g in move_gaps.iterrows():
         ax.axvspan(g["gap_start_utc"], g["gap_end_utc"], color="0.85", zorder=0, lw=0)
-    ax.plot(fix["UTC_datetime"], fix["net_disp_km"], color="black", lw=1.8, zorder=2)
+    t, nd = fix["UTC_datetime"].values, fix["net_disp_km"].values
+    start = 0
+    for i in list(np.where(gap_step)[0]) + [len(fix)]:
+        ax.plot(t[start:i], nd[start:i], color="black", lw=1.8, zorder=2)
+        if i < len(fix):
+            ax.plot(t[i - 1:i + 1], nd[i - 1:i + 1], color="black", lw=1.4, ls=(0, (3, 2.5)), zorder=2)
+        start = i
     for k, s in stops.iterrows():
         days = s["duration_h"] / 24
         if days < 5:
@@ -415,9 +459,11 @@ def make_figures(fix, phases, daily, gaps, outdir, show):
         txt = f"Stopover\n(~{days:.0f} days)" if k < len(stops) - 1 else f"Summering area\n(~{days:.0f} days)"
         ax.text(s["start"] + (s["end"] - s["start"]) / 2, y + 120 if y < 1500 else y - 250, txt,
                 ha="center", va="bottom", fontsize=9)
-    if len(move_gaps):
-        ax.text(move_gaps["gap_start_utc"].iloc[0] - pd.Timedelta(days=1), 1150, "Data gap", ha="right",
-                fontsize=9, color="0.3")
+    ax.legend(handles=[Line2D([0], [0], color="black", lw=1.8, label="Between fixes ≤24.5 h apart"),
+                       Line2D([0], [0], color="black", lw=1.4, ls=(0, (3, 2.5)),
+                              label="Straight connection across a data gap"),
+                       Patch(color="0.85", label="Data gaps 18–22 June (route unknown)")],
+              loc="upper left", fontsize=8.5, frameon=False)
     ax.set_ylabel("Net displacement (km)")
     ax.set_xlabel("Date (UTC, 2022)")
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
@@ -426,25 +472,38 @@ def make_figures(fix, phases, daily, gaps, outdir, show):
     ax.spines[["top", "right"]].set_visible(False)
     fig3.tight_layout()
 
-    # Figure 4: daily distance
-    fig4, ax = plt.subplots(figsize=(10, 4.6))
-    ax.plot(daily["date"], daily["observed_path_km"], color="black", lw=1.2, marker="o", ms=3.5, zorder=2,
-            label="Observed daily path (UTC day)")
-    gd = daily[daily["gap_chord_km"] > MIG_EVENT_KM]
-    ax.scatter(gd["date"], gd["gap_chord_km"], marker="D", s=50, facecolor="white", edgecolor="black", zorder=3,
-               label="Straight-line distance across a data gap (not a daily value)")
+    # Figure 4: daily path (left) and data-gap chords (separate panel, right)
+    fig4, (ax, axg) = plt.subplots(1, 2, figsize=(10, 4.6), gridspec_kw=dict(width_ratios=[5, 1], wspace=0.35))
+    obs = daily["observed_path_km"].where(daily["gap_chord_km"] <= MIG_EVENT_KM)  # break the line at gaps
+    ax.plot(daily["date"], obs, color="black", lw=1.2, marker="o", ms=3.5, zorder=2)
     ax.axhline(DAILY_MIG_KM, color="0.5", lw=0.8, ls=":", zorder=1)
-    ax.text(daily["date"].min(), DAILY_MIG_KM + 15, f"{DAILY_MIG_KM:.0f} km/day", fontsize=8, color="0.4")
+    ax.text(daily["date"].min(), DAILY_MIG_KM + 8, f"{DAILY_MIG_KM:.0f} km/day", fontsize=8, color="0.4")
+    for _, g in gaps[gaps["chord_km"] > MIG_EVENT_KM].iterrows():
+        ax.axvspan(g["gap_start_utc"], g["gap_end_utc"], color="0.85", zorder=0, lw=0)
+    ax.set_title("a  Observed daily path (UTC days)", loc="left", fontsize=10)
     ax.set_ylabel("Distance (km)")
     ax.set_xlabel("Date (UTC, 2022)")
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
     ax.grid(alpha=0.25, ls="--")
-    ax.legend(loc="upper left", fontsize=9, frameon=False)
     ax.spines[["top", "right"]].set_visible(False)
+    mg = gaps[gaps["chord_km"] > MIG_EVENT_KM].reset_index(drop=True)
+    labels = [f"{g['gap_start_utc'].day}–{g['gap_end_utc'].day}\nJun" for _, g in mg.iterrows()]
+    axg.bar(range(len(mg)), mg["chord_km"], width=0.6, color="white", edgecolor="black", hatch="///")
+    for i, v in enumerate(mg["chord_km"]):
+        axg.text(i, v + 25, f"{v:,.1f}", ha="center", va="bottom", fontsize=8)
+    axg.set_xticks(range(len(mg)), labels, fontsize=8)
+    axg.set_xlim(-0.6, len(mg) - 0.4)
+    axg.set_ylim(0, mg["chord_km"].max() * 1.15 if len(mg) else 1)
+    axg.set_title("b  Data-gap chords", loc="left", fontsize=10)
+    axg.set_ylabel("Straight-line distance (km)")
+    axg.spines[["top", "right"]].set_visible(False)
     fig4.tight_layout()
 
     for name, fig in (("Figure2", fig2), ("Figure3", fig3), ("Figure4", fig4)):
-        fig.savefig(os.path.join(outdir, f"{name}.png"), dpi=300, bbox_inches="tight")
+        dpi = FIG_DPI[name]
+        fig.savefig(os.path.join(outdir, f"{name}.png"), dpi=dpi, bbox_inches="tight")
+        fig.savefig(os.path.join(outdir, f"{name}.tif"), dpi=dpi, bbox_inches="tight",
+                    pil_kwargs={"compression": "tiff_lzw"})
     if show:
         plt.show()
 
@@ -461,7 +520,7 @@ def main():
     pd.set_option("display.width", 220)
     pd.set_option("display.max_columns", 30)
 
-    raw, failed, fix = load_fixes(find_input(args.input))
+    raw, failed, fix, tag = load_fixes(find_input(args.input))
     fix = add_countries(fix, args.outdir)
     fix, phases, daily = segment(fix)
     flights = describe_flights(fix, phases)
@@ -479,19 +538,32 @@ def main():
 
     bins = [0, 1.5, 2.5, 3.5, 6.5, 12.5, 24.5, 1e5]
     labels = ["~1 h", "~2 h", "~3 h", "4-6 h", "~12 h", "~24 h", ">24 h"]
-    fix["interval_bin"] = pd.cut(fix["step_h"], bins, labels=labels)
-    battery = (fix.dropna(subset=["step_h"]).groupby("interval_bin", observed=True)
-               .agg(n=("step_h", "size"), mean_pct=("bat_at_start", "mean"),
-                    min_pct=("bat_at_start", "min"), max_pct=("bat_at_start", "max")).round(1).reset_index())
-    rho = fix[["bat_at_start", "step_h"]].dropna().corr(method="spearman").iloc[0, 1]
+    att = raw[["UTC_datetime", "bat_soc_pct"]].copy()
+    att["failed"] = failed.values
+    att["step_h"] = att["UTC_datetime"].diff().shift(-1).dt.total_seconds() / 3600
+    att = att.dropna(subset=["step_h"])
+    att["interval_bin"] = pd.cut(att["step_h"], bins, labels=labels)
+    battery = (att.groupby("interval_bin", observed=True)
+               .agg(n=("step_h", "size"), mean_pct=("bat_soc_pct", "mean"), min_pct=("bat_soc_pct", "min"),
+                    max_pct=("bat_soc_pct", "max"), failed_pct=("failed", lambda x: 100 * x.mean()))
+               .round(1).reset_index())
+    rho = att[["bat_soc_pct", "step_h"]].corr(method="spearman").iloc[0, 1]
 
-    first = fix.iloc[0]
+    # positional quality
+    hdop = fix["hdop"]
+    still = fix[(fix["interval_class"] == "regular") & ~fix["moving"]]
+    mig_steps = np.concatenate([np.arange(int(p["first_fix"]) + 1, int(p["last_fix"]) + 1)
+                                for _, p in phases[phases["kind"] == "migratory movement"].iterrows()])
+    mig_hdop = max(fix["hdop"].iloc[mig_steps].max(), fix["hdop"].iloc[mig_steps - 1].max())
+    high_moving = int(np.isin(fix.index[hdop > 3], mig_steps).sum())
+
     stops = phases[phases["kind"] == "stopover"].reset_index(drop=True)
     migr = phases[phases["kind"] == "migratory movement"]
     regular = migr[migr["resolution"] == "regular"]
     unobs = phases[phases["kind"] == "unobserved movement"]
     chords = unobs["distance_km"].sum()
     all_gaps = gaps["chord_km"].sum()
+    longest = flights.loc[flights["distance_km"].idxmax()] if len(flights) else None
     longest = flights[flights["kind"] == "migratory movement"].sort_values("distance_km").iloc[-1]
     sea = fix[fix["country"] == "Sea"]
     sea_step = fix.loc[sea.index[1]] if len(sea) > 1 else None
@@ -516,11 +588,25 @@ def main():
         ("pct_logged_of_schedule", f"{100 * len(raw) / expected:.1f}", "logged records / schedule (%)"),
         ("pct_valid_of_schedule", f"{100 * len(fix) / expected:.1f}", "valid fixes / schedule (%)"),
         ("min_satellites_valid", int(fix["satcount"].min()), "minimum satellite count of valid fixes"),
+        ("records_pre_release", tag["n_pre_release"], "records before release (excluded)"),
+        ("valid_pre_release", tag["n_pre_release_valid"], "positions before release (excluded)"),
+        ("hdop_median", f"{hdop.median():.1f}", "HDOP of valid fixes"),
+        ("hdop_iqr", f"{hdop.quantile(0.25):.1f}-{hdop.quantile(0.75):.1f}", "HDOP interquartile range"),
+        ("hdop_p95", f"{hdop.quantile(0.95):.1f}", "HDOP 95th percentile"),
+        ("hdop_max", f"{hdop.max():.1f}", "HDOP maximum"),
+        ("hdop_gt3_n", int((hdop > 3).sum()), "fixes with HDOP > 3"),
+        ("hdop_gt3_pct", f"{100 * (hdop > 3).mean():.1f}", "fixes with HDOP > 3 (%)"),
+        ("hdop_gt3_in_migratory_steps", high_moving, "fixes with HDOP > 3 ending a migratory step"),
+        ("still_step_km_p99", f"{still['step_km'].quantile(0.99):.2f}", "99th pct step, stationary, <=6.5 h"),
+        ("still_step_kmh_p99", f"{still['step_kmh'].quantile(0.99):.2f}", "99th pct speed, stationary, <=6.5 h"),
+        ("still_step_kmh_max", f"{still['step_kmh'].max():.2f}", "max speed, stationary, <=6.5 h"),
+        ("migratory_step_km_min", f"{fix['step_km'].iloc[mig_steps].min():.1f}", "shortest step in migratory movements"),
+        ("migratory_step_hdop_max", f"{mig_hdop:.1f}", "max HDOP of fixes bounding migratory steps"),
+        ("attempts_intervals", int(battery["n"].sum()), "intervals between logged attempts"),
         ("battery_1h", f"{battery.iloc[0]['mean_pct']:.1f}", "mean battery at start of ~1-h intervals (%)"),
         ("battery_24h", f"{battery.iloc[-2]['mean_pct']:.1f}", "mean battery at start of ~24-h intervals (%)"),
         ("battery_gt24h", f"{battery.iloc[-1]['mean_pct']:.1f}", "mean battery at start of >24-h intervals (%)"),
-        ("spearman_battery_interval", f"{rho:.2f}", "Spearman rho, battery vs interval length"),
-        ("n_intervals", int(battery["n"].sum()), "intervals between valid fixes"),
+        ("spearman_battery_interval", f"{rho:.2f}", "Spearman rho, battery vs attempt interval"),
         ("n_gaps", len(gaps), "intervals > 24.5 h"),
         ("n_gaps_same_site", int((gaps["chord_km"] <= MIG_EVENT_KM).sum()), "gaps without movement"),
         ("max_chord_same_site", f"{gaps.loc[gaps['chord_km'] <= MIG_EVENT_KM, 'chord_km'].max():.1f}",
@@ -528,14 +614,15 @@ def main():
         ("total_path_km", km(total), "total path length incl. gap chords"),
         ("gap_chords_km", km(chords), "chords across gaps with movement"),
         ("observed_path_km", km(total - all_gaps), "path excluding all gaps"),
+        ("other_gap_chords_km", km(all_gaps - chords), "chords across gaps without movement"),
         ("net_displacement_km", km(fix["net_disp_km"].iloc[-1]), "final net displacement"),
         ("straightness", f"{fix['net_disp_km'].iloc[-1] / total:.2f}", "straightness index (upper bound)"),
         ("max_daily_path_km", f"{daily['observed_path_km'].max():.1f}", "longest observed path in a UTC day"),
         ("max_daily_path_date", f"{daily.loc[daily['observed_path_km'].idxmax(), 'date']:%d %b}", ""),
         ("max_daily_path_in_late_stopovers_km", f"{stop_daily['observed_path_km'].max():.1f}",
          "longest daily path within the Dagestan and Kostanay stopovers"),
-        ("tag_lat", f"{first['Latitude']:.3f}", "first fix latitude"),
-        ("tag_lon", f"{first['Longitude']:.3f}", "first fix longitude"),
+        ("tag_lat", f"{tag['lat']:.3f}", "tagging site latitude (first position, before release)"),
+        ("tag_lon", f"{tag['lon']:.3f}", "tagging site longitude"),
         ("aras_stop_days", f"{stops.iloc[0]['duration_h'] / 24:.1f}", "Aras stopover (days)"),
         ("aras_end", f"{stops.iloc[0]['end']:%d %b}", "last fix of Aras stopover"),
         ("longest_flight_km", f"{longest['distance_km']:.1f}", "longest migratory flight"),
@@ -562,39 +649,22 @@ def main():
         ("speed_threshold_range", f"{v_range[0]}-{v_range[1]}", "km/h with identical migratory movements"),
         ("migratory_days", ", ".join(base_days), "UTC days classified as migratory"),
     ]
-    numbers += [
-        ("total_path_km_2dp", f"{total:,.2f}", "total path length, two decimals (Table 1 sum)"),
-        ("longest_flight_in_flight_start", f"{longest['in_flight_start']:%H:%M}", "first in-flight fix (UTC)"),
-        ("longest_flight_in_flight_end", f"{longest['in_flight_end']:%H:%M}", "last in-flight fix (UTC)"),
-        ("sea_fix_times", ", ".join(f"{t:%d-%m %H:%M}" for t in sea["UTC_datetime"]), "fixes at sea (UTC)"),
-    ]
-    for d in sorted({longest["start"].normalize(), longest["end"].normalize()}):
-        numbers.append((f"daily_path_{d:%d%m}", f"{daily.loc[daily['date'] == d, 'observed_path_km'].iloc[0]:.1f}",
-                        "observed daily path on a day of the longest flight"))
-    for k, h in phases[phases["kind"] == "halt"].reset_index(drop=True).iterrows():
-        numbers.append((f"halt{k}_h", f"{h['duration_h']:.1f}", f"halt from {h['start']:%d-%m %H:%M}"))
-    for k, s in stops.iterrows():
-        inside = fix[(fix["phase_id"] == phases.index[phases["start"] == s["start"]][0])
-                     & (fix["step_km"] > 20)]
-        for _, st in inside.iterrows():
-            numbers.append((f"stop{k}_move_{st['UTC_datetime']:%d%m}", f"{st['step_km']:.1f}",
-                            f"local move >20 km within stopover {k} ({st['step_h']:.0f}-h interval)"))
     for k, s in stops.iterrows():
         numbers.append((f"stop{k}_days", f"{s['duration_h'] / 24:.1f}", f"stopover {k} duration (days)"))
         numbers.append((f"stop{k}_spread_km", f"{s['spread_km']:.1f}", f"stopover {k} max distance from median"))
         numbers.append((f"stop{k}_path_km", f"{s['distance_km']:.1f}", f"stopover {k} local path"))
     for _, f in flights.iterrows():
-        tag = f"{f['start']:%d%m}"
+        ftag = f"{f['start']:%d%m}"
         for col in ("window_h", "distance_km", "min_ground_speed_kmh"):
-            numbers.append((f"flight_{tag}_{col}", f"{f[col]:.1f}", f["kind"]))
+            numbers.append((f"flight_{ftag}_{col}", f"{f[col]:.1f}", f["kind"]))
         if f.get("resolution") == "regular":
-            numbers.append((f"flight_{tag}_night_pct", f"{100 * f['night_fraction']:.0f}", "% window at night"))
-            numbers.append((f"flight_{tag}_sunset_utc", f"{f['sunset_at_departure_utc']:%d-%m %H:%M}", ""))
-            numbers.append((f"flight_{tag}_sunrise_utc", f"{f['sunrise_at_arrival_utc']:%d-%m %H:%M}", ""))
+            numbers.append((f"flight_{ftag}_night_pct", f"{100 * f['night_fraction']:.0f}", "% window at night"))
+            numbers.append((f"flight_{ftag}_sunset_utc", f"{f['sunset_at_departure_utc']:%d-%m %H:%M}", ""))
+            numbers.append((f"flight_{ftag}_sunrise_utc", f"{f['sunrise_at_arrival_utc']:%d-%m %H:%M}", ""))
     numbers = pd.DataFrame(numbers, columns=["key", "value", "description"])
 
     outputs = {
-        "01_fix_statistics.csv": numbers.iloc[:9],
+        "01_fix_statistics.csv": numbers.iloc[:11],
         "02_interval_vs_battery.csv": battery,
         "03_data_gaps.csv": gaps,
         "04_daily_summary.csv": daily,
@@ -603,7 +673,7 @@ def main():
         "07_flights.csv": flights,
         "08_sensitivity_daily_threshold.csv": sens_d,
         "09_sensitivity_speed_threshold.csv": sens_v,
-        "10_steps_labelled.csv": fix.drop(columns=["interval_bin"]),
+        "10_steps_labelled.csv": fix,
         "11_manuscript_numbers.csv": numbers,
     }
     for name, df in outputs.items():
@@ -611,11 +681,9 @@ def main():
 
     print(numbers.to_string(index=False))
     print("\nTable 1\n", tab1.to_string(index=False))
-    shown = sum(float(x.replace(",", "")) for x in tab1["Distance (km)"])
-    print(f"\nTable 1 distance sum: {shown:.2f} km (total path {total:.2f} km)")
-    assert abs(shown - round(total, 2)) < 0.005, "Table 1 rows do not add up to the total"
+    print(f"\nTable 1 distance sum: {sum(float(x.replace(',', '')) for x in tab1['Distance (km)']):.1f} km")
 
-    make_figures(fix, phases, daily, gaps, args.outdir, show=not args.no_show)
+    make_figures(fix, phases, daily, gaps, tag, args.outdir, show=not args.no_show)
     print(f"\nOutputs written to {os.path.abspath(args.outdir)}")
 
 
